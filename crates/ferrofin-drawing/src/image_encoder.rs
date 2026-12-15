@@ -266,7 +266,7 @@ impl ImageCrateEncoder {
     }
 
     /// Encodes `image` as a baseline JPEG at `quality` (0-100)
-    /// with **4:2:0 chroma subsampling and optimized Huffman tables**, mirroring
+    /// with **4:2:0 chroma subsampling in a single interleaved scan**, mirroring
     /// the C# oracle's `bitmap.Encode(stream, SKEncodedImageFormat.Jpeg, quality)`.
     ///
     /// Every JPEG goes through here except a trickplay tile written with
@@ -292,27 +292,31 @@ impl ImageCrateEncoder {
     /// - **4:2:0 chroma subsampling**, as above. That crate's own default is
     ///   quality-dependent (4:4:4 at `quality >= 90`), so it is set explicitly
     ///   rather than inherited.
-    /// - **Optimized Huffman tables** (libjpeg `optimize_coding = TRUE`), which
-    ///   `jpeg-encoder` leaves off. Measured on the wire against Jellyfin
-    ///   10.11.8: its tiles carry content-derived tables with 11/93/11/56
-    ///   symbols where libjpeg's standard tables have 12/162/12/162. On the flat,
-    ///   mostly-DC content a trickplay tile is made of, that difference alone is
-    ///   a factor of two in file size — for the same quantization tables (verified
-    ///   byte-identical between the two servers' tiles) and the same pixels
-    ///   (mean absolute difference 0.005/255).
+    /// - **A single interleaved scan with the standard Huffman tables** —
+    ///   deliberately *not* libjpeg's `optimize_coding = TRUE`, although Skia
+    ///   sets it. In `jpeg-encoder` 0.7.1, enabling its optimized tables makes
+    ///   `encode_image_internal` take the sequential path: one SOS per
+    ///   component instead of one interleaved scan. That layout is valid but
+    ///   zune-jpeg < 0.5.16 — the `image` crate's decoder, e.g. in the Native
+    ///   Jelly client — mis-decodes it, leaving the chroma planes at 0 so the
+    ///   image renders green with stripes (see [`crate::split_scans`], which
+    ///   still decodes such files — ours from before this change, or another
+    ///   encoder's — when *we* read them). The standard tables cost file size:
+    ///   measured on the wire against Jellyfin 10.11.8, whose tiles carry
+    ///   content-derived tables with 11/93/11/56 symbols where the standard
+    ///   tables have 12/162/12/162, that difference alone is a factor of two
+    ///   on the flat, mostly-DC content a trickplay tile is made of — for the
+    ///   same quantization tables (verified byte-identical between the two
+    ///   servers' tiles) and the same pixels (mean absolute difference
+    ///   0.005/255). `TrickplayManager` derives `Bandwidth` from the tile's
+    ///   actual file length, so the larger tile still reports a true budget.
     /// - **Baseline, not progressive**, and box-averaged chroma downsampling
     ///   (libjpeg's `h2v2_downsample`) — both already the crate's defaults.
     ///
-    /// Optimized coding costs a second entropy pass over the image. Skia pays it
-    /// on every JPEG Jellyfin writes, and it halves what this server stores and
-    /// serves, so Ferrofin pays it too. With it, `jpeg-encoder` codes each
-    /// component in a scan of its own (Skia interleaves them in one), a layout
-    /// every decoder must read but the `image` crate's misreads, so this crate
-    /// reads such files back through `jpeg-decoder` ([`crate::split_scans`]).
-    ///
     /// The output is still not byte-identical to Skia's — no two independent
-    /// JPEG writers are — but the two now agree on subsampling, quantization and
-    /// entropy coding, which is everything a client can observe about the format.
+    /// JPEG writers are — but the two now agree on subsampling, quantization
+    /// and scan structure, which is everything a client can observe about the
+    /// format except file size.
     ///
     /// One recorded, decoder-invisible divergence remains: `jpeg-encoder`
     /// hardcodes the SOF component identifiers to 0/1/2 (`init_components`,
@@ -362,7 +366,11 @@ impl ImageCrateEncoder {
         let mut encoder = JpegEncoder::new(&mut bytes, quality);
         encoder.set_sampling_factor(sampling);
         encoder.set_chroma_subsampling_method(ChromaSubsamplingMethod::Average);
-        encoder.set_optimized_huffman_tables(true);
+        // Optimized Huffman tables deliberately left off (the crate default):
+        // `jpeg-encoder` switches to one scan per component when they are on,
+        // and zune-jpeg < 0.5.16 mis-decodes multi-scan baseline JPEGs (chroma
+        // planes stay 0, so images render green). Interleaved + standard
+        // tables decode everywhere. See `encode_jpeg`'s doc.
         encoder
             .encode(rgb.as_raw(), width, height, JpegColorType::Rgb)
             .map_err(|e| DrawingError::jpeg_encode(format!("encode {output_path}"), e))?;
@@ -2986,74 +2994,96 @@ mod tests {
         panic!("no SOF marker found");
     }
 
-    /// The number of symbols in each of a JPEG's Huffman tables (DHT segments),
-    /// in file order.
-    ///
-    /// libjpeg's *standard* tables always have 12/162 symbols per DC/AC table;
-    /// tables derived from the image's own statistics (`optimize_coding = TRUE`)
-    /// are shorter. Jellyfin 10.11.8's trickplay tile, measured on the wire,
-    /// carries 11/93/11/56 — so Skia optimizes, and a Ferrofin tile with the
-    /// standard 12/162/12/162 is twice the size for identical pixels.
-    fn jpeg_huffman_symbol_counts(bytes: &[u8]) -> Vec<usize> {
-        let mut counts = Vec::new();
-        let mut i = 2;
+    /// A JPEG's scan layout: the SOF component count, and the component
+    /// count of each SOS (scan) in file order. A single interleaved scan is
+    /// `(3, vec![3])` for colour; jpeg-encoder's sequential path writes one
+    /// SOS per component (`(3, vec![1, 1, 1])`), which zune-jpeg < 0.5.16
+    /// mis-decodes (green images) — see `encode_jpeg`'s doc.
+    fn jpeg_scan_layout(bytes: &[u8]) -> (usize, Vec<usize>) {
+        let mut sof_components = None;
+        let mut scans = Vec::new();
+        let mut i = 2; // skip SOI
         while i + 4 <= bytes.len() {
             assert_eq!(bytes[i], 0xFF, "not a JPEG marker at offset {i}");
             let marker = bytes[i + 1];
             let length = (usize::from(bytes[i + 2]) << 8) | usize::from(bytes[i + 3]);
-            if marker == 0xDA {
-                break; // start of scan: no more tables
-            }
-            if marker == 0xC4 {
-                let segment = &bytes[i + 4..i + 2 + length];
-                let mut j = 0;
-                while j + 17 <= segment.len() {
-                    let symbols: usize =
-                        segment[j + 1..j + 17].iter().map(|c| usize::from(*c)).sum();
-                    counts.push(symbols);
-                    j += 17 + symbols;
+            match marker {
+                // SOF0 (baseline), SOF1 (extended sequential), SOF2 (progressive).
+                0xC0..=0xC2 => sof_components = Some(usize::from(bytes[i + 9])),
+                0xDA => {
+                    // SOS: Ns (component count) is the segment's first byte.
+                    scans.push(usize::from(bytes[i + 4]));
+                    // Skip the entropy-coded data to the next real marker:
+                    // FF00 is a stuffed FF, FFD0..=FFD7 are restart markers,
+                    // and a bare FF is fill. Anything else is a marker.
+                    let mut j = i + 2 + length;
+                    while j + 1 < bytes.len() {
+                        if bytes[j] == 0xFF {
+                            match bytes[j + 1] {
+                                0x00 | 0xD0..=0xD7 => j += 2,
+                                0xFF => j += 1,
+                                _ => break,
+                            }
+                        } else {
+                            j += 1;
+                        }
+                    }
+                    i = j;
+                    continue;
                 }
+                0xD9 => break, // EOI
+                _ => {}
             }
             i += 2 + length;
         }
-        counts
+        (sof_components.expect("no SOF marker found"), scans)
     }
 
-    /// Skia sets libjpeg's `optimize_coding`, so its Huffman tables are derived
-    /// from the image rather than being the standard 12/162-symbol pair. On the
-    /// flat content a trickplay tile is made of this is a 2x difference in bytes
-    /// — and `TrickplayManager` turns bytes straight into the `Bandwidth` a
-    /// client budgets its scrub prefetch from, so it is not a disk-space nicety.
-    #[tokio::test]
-    async fn jpeg_uses_optimized_huffman_tables() {
-        let dir = TempDir::new().expect("tempdir");
-        let input = fixture(&dir, "src.png", 64, 64);
-        let output = out_path(&dir, "out.jpg");
-
-        ImageCrateEncoder::new()
-            .encode_image(
-                &input,
-                Utc::now(),
-                &output,
-                false,
-                None,
-                90,
-                &ImageProcessingOptions {
-                    width: Some(32),
-                    height: Some(32),
-                    ..Default::default()
-                },
-                ImageFormat::Jpg,
-            )
-            .await
-            .expect("encode");
-
-        let counts = jpeg_huffman_symbol_counts(&std::fs::read(&output).expect("read jpeg"));
-        assert!(!counts.is_empty(), "no DHT segment found");
-        assert!(
-            counts.iter().all(|n| *n < 162),
-            "standard (unoptimized) libjpeg tables leaked through: {counts:?}"
-        );
+    /// Every JPEG Ferrofin writes must be a single interleaved scan carrying
+    /// every SOF component. `jpeg-encoder` falls back to one SOS per
+    /// component when its optimized Huffman tables are enabled, and
+    /// zune-jpeg < 0.5.16 (the `image` crate's decoder — e.g. the Native
+    /// Jelly client) mis-decodes that layout: chroma planes stay 0 and the
+    /// image renders green with stripes. Checked for the 4:2:0 default, the
+    /// 4:4:4 (`full_chroma`) trickplay path, and a grayscale source.
+    #[test]
+    fn jpeg_is_a_single_interleaved_scan() {
+        let rgb = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            16,
+            16,
+            image::Rgb([200, 30, 30]),
+        ));
+        let luma =
+            DynamicImage::ImageLuma8(image::GrayImage::from_pixel(16, 16, image::Luma([128])));
+        let cases: [(&str, Vec<u8>); 3] = [
+            (
+                "rgb 4:2:0",
+                ImageCrateEncoder::encode_jpeg(&rgb, "rgb420.jpg", 90).expect("encode"),
+            ),
+            (
+                "rgb 4:4:4",
+                ImageCrateEncoder::encode_jpeg_sampled(
+                    &rgb,
+                    "rgb444.jpg",
+                    90,
+                    SamplingFactor::F_1_1,
+                )
+                .expect("encode"),
+            ),
+            (
+                "grayscale",
+                ImageCrateEncoder::encode_jpeg(&luma, "gray.jpg", 90).expect("encode"),
+            ),
+        ];
+        for (name, bytes) in cases {
+            let (sof_components, scans) = jpeg_scan_layout(&bytes);
+            assert_eq!(
+                scans,
+                vec![sof_components],
+                "{name}: expected exactly one interleaved SOS with all \
+                 {sof_components} SOF components, got {scans:?}"
+            );
+        }
     }
 
     /// Skia writes every JPEG with `SkJpegEncoder`'s default `Downsample::k420`

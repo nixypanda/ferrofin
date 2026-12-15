@@ -5,8 +5,10 @@
 //! more than one scan: Y in one, Cb and Cr in others. Every DCT decoder must
 //! read that ("Interleaved and non-interleaved scans", ITU-T T.81 Table 1).
 //! libjpeg's `cjpeg` writes it from a scan script, and `jpeg-encoder` writes it
-//! whenever its Huffman tables are optimized, so every JPEG this crate writes
-//! has it (`ImageCrateEncoder::encode_jpeg`).
+//! whenever its Huffman tables are optimized — which is why
+//! `ImageCrateEncoder::encode_jpeg` no longer enables them and writes a single
+//! interleaved scan. Files written before that change (and other encoders'
+//! output) still have separate scans, and this crate must read them.
 //!
 //! zune-jpeg 0.5.15, the `image` crate's JPEG decoder, reads such a file to
 //! the wrong colours and reports no error: with subsampled chroma it leaves
