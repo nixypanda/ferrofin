@@ -601,28 +601,33 @@ impl<W: JfifWrite> Encoder<W> {
         let (horizontal_sampling_factor, vertical_sampling_factor) =
             self.sampling_factor.get_sampling_factors();
 
+        // Ferrofin patch: component IDs are 1-based per JFIF (1 for luma,
+        // 1/2/3 for YCbCr, 1..=4 for CMYK/YCCK), not 0-based as upstream
+        // 0.7.1 writes them. Some decoders (e.g. LG webOS TV) misread
+        // 0-based files. The ID is only written to the SOF/SOS headers;
+        // components are bound positionally everywhere else. See PATCHED.md.
         match color {
             JpegColorType::Luma => {
-                add_component!(self.components, 0, 0, 1, 1);
+                add_component!(self.components, 1, 0, 1, 1);
             }
             JpegColorType::Ycbcr => {
                 add_component!(
                     self.components,
-                    0,
+                    1,
                     0,
                     horizontal_sampling_factor,
                     vertical_sampling_factor
                 );
-                add_component!(self.components, 1, 1, 1, 1);
                 add_component!(self.components, 2, 1, 1, 1);
+                add_component!(self.components, 3, 1, 1, 1);
             }
             JpegColorType::Cmyk => {
-                add_component!(self.components, 0, 1, 1, 1);
                 add_component!(self.components, 1, 1, 1, 1);
                 add_component!(self.components, 2, 1, 1, 1);
+                add_component!(self.components, 3, 1, 1, 1);
                 add_component!(
                     self.components,
-                    3,
+                    4,
                     0,
                     horizontal_sampling_factor,
                     vertical_sampling_factor
@@ -631,16 +636,16 @@ impl<W: JfifWrite> Encoder<W> {
             JpegColorType::Ycck => {
                 add_component!(
                     self.components,
-                    0,
+                    1,
                     0,
                     horizontal_sampling_factor,
                     vertical_sampling_factor
                 );
-                add_component!(self.components, 1, 1, 1, 1);
                 add_component!(self.components, 2, 1, 1, 1);
+                add_component!(self.components, 3, 1, 1, 1);
                 add_component!(
                     self.components,
-                    3,
+                    4,
                     0,
                     horizontal_sampling_factor,
                     vertical_sampling_factor

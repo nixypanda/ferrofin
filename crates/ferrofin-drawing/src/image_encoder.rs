@@ -314,12 +314,13 @@ impl ImageCrateEncoder {
     /// JPEG writers are — but the two now agree on subsampling, quantization and
     /// entropy coding, which is everything a client can observe about the format.
     ///
-    /// One recorded, decoder-invisible divergence remains: `jpeg-encoder`
-    /// hardcodes the SOF component identifiers to 0/1/2 (`init_components`,
-    /// v0.7.1), where libjpeg — and so Skia — writes the JFIF-conventional
-    /// 1/2/3. JPEG decoders bind components positionally and match the SOS
-    /// selectors against whatever the SOF declared, so no client can observe
-    /// this; the crate exposes no knob for it.
+    /// `jpeg-encoder` upstream hardcodes its SOF component identifiers to
+    /// 0/1/2 (`init_components`, v0.7.1), where libjpeg — and so Skia —
+    /// writes the JFIF-conventional 1/2/3. Most decoders bind components
+    /// positionally and cannot observe that, but an LG webOS TV decoder
+    /// misreads 0-based files (green, striped artwork), so Ferrofin uses a
+    /// vendored copy of the crate patched to 1-based IDs
+    /// (`vendor/jpeg-encoder`, see its `PATCHED.md`).
     fn encode_jpeg(
         image: &DynamicImage,
         output_path: &str,
@@ -2960,11 +2961,8 @@ mod tests {
     /// JPEG's SOF marker, in declaration order (Y, Cb, Cr).
     ///
     /// `[(2, 2), (1, 1), (1, 1)]` is 4:2:0 — luma sampled twice per chroma
-    /// sample on both axes; `[(1, 1), (1, 1), (1, 1)]` is 4:4:4. The component
-    /// *identifiers* are deliberately not returned: `jpeg-encoder` numbers them
-    /// 0/1/2 where libjpeg (and therefore Skia) uses the JFIF-conventional
-    /// 1/2/3. Decoders bind components positionally, so that difference is
-    /// invisible to every client; the sampling factors are not.
+    /// sample on both axes; `[(1, 1), (1, 1), (1, 1)]` is 4:4:4. (The
+    /// component *identifiers* are covered by `jpeg_component_ids` below.)
     fn jpeg_sampling_factors(bytes: &[u8]) -> Vec<(u8, u8)> {
         let mut i = 2; // skip SOI
         while i + 4 <= bytes.len() {
@@ -2980,6 +2978,26 @@ mod tests {
                         (sampling >> 4, sampling & 0x0F)
                     })
                     .collect();
+            }
+            i += 2 + length;
+        }
+        panic!("no SOF marker found");
+    }
+
+    /// The component identifiers of a JPEG's SOF marker, in declaration
+    /// order (Y, Cb, Cr). JFIF requires 1/2/3 for YCbCr, as libjpeg/Skia
+    /// write; upstream `jpeg-encoder` 0.7.1 writes 0/1/2, which an LG webOS
+    /// TV decoder misreads — hence the vendored patch (see `PATCHED.md`).
+    fn jpeg_component_ids(bytes: &[u8]) -> Vec<u8> {
+        let mut i = 2; // skip SOI
+        while i + 4 <= bytes.len() {
+            assert_eq!(bytes[i], 0xFF, "not a JPEG marker at offset {i}");
+            let marker = bytes[i + 1];
+            let length = (usize::from(bytes[i + 2]) << 8) | usize::from(bytes[i + 3]);
+            // SOF0 (baseline), SOF1 (extended sequential), SOF2 (progressive).
+            if (0xC0..=0xC2).contains(&marker) {
+                let count = usize::from(bytes[i + 9]);
+                return (0..count).map(|k| bytes[i + 10 + 3 * k]).collect();
             }
             i += 2 + length;
         }
@@ -3099,6 +3117,18 @@ mod tests {
             vec![(2, 2), (1, 1), (1, 1)],
             "quality {quality} must still be 4:2:0"
         );
+    }
+
+    /// Regression: upstream `jpeg-encoder` 0.7.1 writes SOF component IDs
+    /// 0/1/2; JFIF (and libjpeg/Skia) use 1/2/3, and an LG webOS TV decoder
+    /// renders 0-based files green with horizontal stripes. Ferrofin
+    /// vendors a patched copy, so a small RGB encode must declare 1/2/3.
+    #[test]
+    fn jpeg_component_ids_are_jfif_1_based() {
+        let image =
+            DynamicImage::ImageRgb8(image::RgbImage::from_pixel(8, 8, image::Rgb([200, 30, 30])));
+        let bytes = ImageCrateEncoder::encode_jpeg(&image, "ids.jpg", 90).expect("encode");
+        assert_eq!(jpeg_component_ids(&bytes), vec![1, 2, 3]);
     }
 
     #[tokio::test]
